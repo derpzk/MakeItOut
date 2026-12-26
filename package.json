@@ -1,0 +1,19 @@
+{
+  "name": "makeitout",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "npm run compile && node dist/server.js",
+    "build": "npm run compile && node dist/build.js",
+    "test": "npm run compile && node --test dist/test/*.test.js",
+    "compile": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^24.2.0",
+    "typescript": "^5.9.3"
+  }
+}
