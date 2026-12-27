@@ -1,11 +1,6 @@
 // The browser and API share the allowed choices and the JSON wire format.
 export const statuses = ["Going", "Unavailable", "Don't know yet"] as const;
-export const rides = [
-  "All good",
-  "Looking for a ride",
-  "Driving",
-  "Got a ride",
-] as const;
+export const rides = ["Got a ride", "Looking for a ride", "Driving"] as const;
 
 export interface PlanDetails {
   title: string;
@@ -31,6 +26,7 @@ export interface RSVP {
 }
 
 export interface Account {
+  nickname: string | null;
   id: string;
   name: string;
   avatar: string;

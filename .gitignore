@@ -5,3 +5,8 @@ dist/
 *.zip
 .env
 .dev.vars
+
+.wrangler/
+.env.*
+!.env.example
+.dev.vars.*

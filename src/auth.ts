@@ -38,8 +38,9 @@ export async function session(req: Request, db: Database): Promise<Account | nul
   const token = cookie(req, sessionCookie);
   if (!token) return null;
   return db.prepare(`
-    SELECT a.id, a.name, a.avatar FROM discord_sessions s
+    SELECT a.id, a.name, a.avatar, n.nickname FROM discord_sessions s
     JOIN discord_accounts a ON a.id = s.account_id
+    LEFT JOIN discord_nicknames n ON n.account_id = a.id
     WHERE s.token = ? AND s.expires > ?
   `).bind(token, String(now())).first<Account>();
 }
@@ -61,34 +62,34 @@ export async function auth(req: Request, db: Database, config: DiscordConfig): P
     return json({ account, configured, ids });
   }
 
+  if (path === "/api/auth/nickname" && req.method === "POST") {
+    const account = await session(req, db);
+    if (!account || req.headers.get("x-mio-account") !== account.id)
+      return json({error: "Sign in again to change your nickname."}, 403);
+    const body = await req.json() as {nickname?: unknown};
+    if (typeof body?.nickname !== "string" || body.nickname.trim().length > 40)
+      return json({error: "Use up to 40 characters."}, 400);
+    const nickname = body.nickname.trim();
+    if (nickname) {
+      await db.prepare(`
+        INSERT INTO discord_nicknames (account_id, nickname) VALUES (?, ?)
+        ON CONFLICT(account_id) DO UPDATE SET nickname = excluded.nickname
+      `).bind(account.id, nickname).run();
+    } else {
+      await db.prepare("DELETE FROM discord_nicknames WHERE account_id = ?")
+        .bind(account.id).run();
+    }
+    return json({nickname: nickname || null});
+  }
+
   if (path === "/api/auth/logout" && req.method === "POST") {
     if (req.headers.get("x-mio-action") !== "logout") return json({error: "Invalid request."}, 403);
     await db.prepare("DELETE FROM discord_sessions WHERE token = ?").bind(cookie(req, sessionCookie)).run();
     return jsonLogout(secure);
   }
 
-  if (path === "/api/auth/link" && req.method === "POST") {
-    const account = await session(req, db);
-    const guest = req.headers.get("x-guest-key");
-    if (!account || !guest || !/^[a-f0-9-]{36}$/.test(guest))
-      return json({error: "Sign in to link guest plans."}, 403);
-    if (req.headers.get("x-mio-account") !== account.id)
-      return json({error: "Your sign-in changed. Reload the page."}, 409);
-    const identity = "discord:" + account.id;
-    // Both entries could have independent RSVPs for the same plan. Never
-    // overwrite one of them. The unique constraint also protects concurrent links.
-    const conflict = await db.prepare(`
-      SELECT 1 FROM responses a JOIN responses b ON a.event_id = b.event_id
-      WHERE a.guest_key = ? AND b.guest_key = ? LIMIT 1
-    `).bind(guest, identity).first();
-    if (conflict) return json({error: "Both identities have responded to the same plan. No plans were moved."}, 409);
-    await db.batch([
-      db.prepare("UPDATE events SET owner = ? WHERE owner = ?").bind(identity, guest),
-      db.prepare("UPDATE responses SET guest_key = ? WHERE guest_key = ?").bind(identity, guest),
-    ]);
-    return json({ok: true});
-  }
-
+  if (path !== "/api/auth/discord" && path !== "/api/auth/discord/callback")
+    return json({error: "Not found."}, 404);
   if (!configured || !clientId || !secret || !callback) return json({error: "Discord login is not configured."}, 503);
   if (req.method !== "GET") return json({error: "Method not allowed."}, 405);
 
@@ -107,7 +108,6 @@ export async function auth(req: Request, db: Database, config: DiscordConfig): P
     return redirect(authorize.href, [setCookie(stateCookie, state, stateSeconds, secure)]);
   }
 
-  if (path !== "/api/auth/discord/callback") return json({error: "Not found."}, 404);
   const state = url.searchParams.get("state");
   const clear = setCookie(stateCookie, "", 0, secure);
   const fail = (destination = "/") => redirect(destination + (destination.includes("?") ? "&" : "?") + "login=failed", [clear]);
@@ -139,9 +139,9 @@ export async function auth(req: Request, db: Database, config: DiscordConfig): P
       signal: AbortSignal.timeout(10000),
     });
     if (!profile.ok) return fail(attempt.destination);
-    const user = await profile.json() as {id: string; global_name?: string; username: string; avatar?: string};
+    const user = await profile.json() as {id: string; username: string; avatar?: string};
     if (!/^\d{1,20}$/.test(user.id) || !user.username) return fail(attempt.destination);
-    const name = (user.global_name || user.username).slice(0, 40);
+    const name = user.username.slice(0, 40);
     const avatar = user.avatar && /^(a_)?[a-f0-9]{32}$/.test(user.avatar)
       ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=128` : "";
     // Discord tokens are used only to read the profile. Store a fresh local

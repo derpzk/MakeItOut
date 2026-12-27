@@ -5,10 +5,10 @@ import { readFileSync } from "node:fs";
 import { api } from "../src/api.js";
 import { sqliteDatabase } from "../src/sqlite.js";
 
-test("Discord login, guest plan linking, cross-device ownership and logout", async t => {
+test("Discord login, guest ownership isolation, cross-device ownership and logout", async t => {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
-  for (const file of ["0000_init.sql", "0001_discord.sql"])
+  for (const file of ["0000_init.sql", "0001_discord.sql", "0002_nicknames.sql"])
     sql.exec(readFileSync(new URL("../../drizzle/" + file, import.meta.url), "utf8"));
   const db = sqliteDatabase(sql);
   const config = {
@@ -28,7 +28,7 @@ test("Discord login, guest plan linking, cross-device ownership and logout", asy
   const original = await (await request("events", "", {
     title: "Dinner", date: "2027-05-01", time: "18:00", hostName: "Guest",
   })).json() as {id:string};
-  const endpoint = "events/" + original.id;
+  const guestEndpoint = "events/" + original.id;
   const calls = t.mock.method(globalThis, "fetch", async (input: string, options: RequestInit) => {
     if (input === "https://discord.com/api/oauth2/token") {
       assert.equal((options.body as URLSearchParams).get("client_secret"), "test-secret");
@@ -63,22 +63,40 @@ test("Discord login, guest plan linking, cross-device ownership and logout", asy
   const first = await signIn();
   const get = async (path: string, cookie: string) => (await request(path, cookie)).json() as Promise<any>;
   const session = await get("auth/session", first);
-  assert.equal(session.account.name, "Alex");
+  assert.equal(session.account.name, "alex");
   assert.equal(session.ids.length, 0);
-  assert.equal((await get(endpoint, first)).isOwner, false);
-  assert.equal((await request("auth/link", first, {}, "1234")).status, 200);
+  assert.equal((await get(guestEndpoint, first)).isOwner, false);
+  assert.equal((await request("auth/link", first, {}, "1234")).status, 404);
+  assert.equal((await get(guestEndpoint, "")).isOwner, true);
+  const created = await (await request("events", first, {
+    title: "Dinner", date: "2027-05-01", time: "18:00",
+  }, "1234")).json() as {id: string};
+  const endpoint = "events/" + created.id;
+  assert.equal((await request("auth/nickname", "", {nickname: "Sam"}, "1234")).status, 403);
+  assert.equal((await request("auth/nickname", first, {nickname: "  Sam  "}, "1234")).status, 200);
   const second = await signIn();
-  assert.deepEqual((await get("auth/session", second)).ids, [original.id]);
+  assert.equal((await get("auth/session", second)).account.nickname, "Sam");
+  assert.equal((await get(endpoint, second)).hostName, "Sam");
+  assert.equal((await request("auth/nickname", second, {nickname: ""}, "1234")).status, 200);
+
+  assert.deepEqual((await get("auth/session", second)).ids, [created.id]);
   const plan = await get(endpoint, second);
   assert.equal(plan.isOwner, true);
+  assert.equal(plan.hostName, "alex");
+  assert.equal(plan.members[0].name, "alex");
+  const updated = await request(endpoint + "/rsvp", second, {
+    name: "Wrong name", status: "Going", ride: "Got a ride",
+  }, "1234", "PUT");
+  assert.equal(updated.status, 200);
+  assert.equal((await updated.json() as typeof plan).members[0].name, "alex");
   assert.match(plan.members[0].avatar, /^https:\/\/cdn.discordapp.com\/avatars\/1234\//);
   assert.equal((await get(endpoint, "")).isOwner, false);
   assert.equal((await request(endpoint, "", undefined, "1234")).status, 409);
   assert.equal((await request("auth/logout", first, {})).status, 200);
   assert.equal((await get("auth/session", first)).account, null);
   assert.equal((await get(endpoint, second)).isOwner, true);
-  const guestRSVP = await request(endpoint + "/rsvp", "", { name: "Guest", status: "Going", ride: "All good" }, "", "PUT");
+  const guestRSVP = await request(endpoint + "/rsvp", "", { name: "Guest", status: "Going", ride: "Got a ride" }, "", "PUT");
   assert.equal(guestRSVP.status, 200);
-  assert.equal((await request("auth/link", second, {}, "1234")).status, 409);
+
   assert.equal((await get(endpoint, second)).members.length, 2);
 });

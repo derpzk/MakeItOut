@@ -41,6 +41,9 @@ const uuid = () =>
 let key = localStorage.getItem("mio-key") || uuid();
 localStorage.setItem("mio-key", key);
 let account: Account | null = null;
+let guestName = localStorage.getItem("mio-name")?.trim() || "";
+// Older visits could save the generated guest label as a name.
+if (guestName === "Guest " + key.slice(0, 4)) guestName = "";
 let planStorage = "mio-events";
 let ids: string[] = [];
 let filter = "upcoming";
@@ -57,18 +60,22 @@ async function start() {
 
   const controls = $("#account");
   if (account) {
-    controls.innerHTML = avatar(account.avatar) + '<strong>' + esc(account.name) +
-      '</strong><button class="quiet" id="logout">Sign out</button>';
-    $("#logout").onclick = () => accountAction("logout");
-    const guestPlans: string[] = JSON.parse(localStorage.getItem("mio-events") || "[]");
-    if (guestPlans.length) {
-      controls.insertAdjacentHTML("beforeend", '<button class="quiet" id="link-plans">Link guest plans</button>');
-      $("#link-plans").onclick = () => {
-        if (confirm("Move your guest plans and RSVPs from this browser to your Discord account? You’ll need to sign in to manage them afterward.")) {
-          accountAction("link");
-        }
-      };
-    }
+    controls.innerHTML = '<button id="account-profile" aria-label="Profile">' +
+      avatar(account.avatar) + '<strong>' + esc(account.name) +
+      '</strong></button>';
+    $("#account-profile").onclick = () => {
+      modal.innerHTML = '<div class="modal-head"><h2>Profile</h2>' +
+        '<button class="close" id="close" aria-label="Close">×</button></div>' +
+        '<div class="account-details">' + avatar(account!.avatar) +
+        '<div><strong>' + esc(account!.name) + '</strong><div class="meta">Signed in with Discord</div></div></div>' +
+        '<div class="profile-actions">' +
+        '<button class="quiet" id="edit-nickname">Set nickname</button>' +
+        '<button class="quiet" id="logout">Sign out</button></div>';
+      $("#close").onclick = () => modal.close();
+      $("#edit-nickname").onclick = editNickname;
+      $("#logout").onclick = () => logout();
+      modal.showModal();
+    };
   } else {
     controls.innerHTML = '<button class="discord-login" id="login">Sign in with Discord</button>';
     $("#login").onclick = () => {
@@ -84,28 +91,120 @@ async function start() {
       pendingResponse.then(() => location.assign(destination));
     };
   }
+  controls.insertAdjacentHTML("afterbegin", '<button id="my-plans" hidden><span aria-hidden="true">‹</span> My plans</button>');
+  const myPlans = $("#my-plans");
+  let lastScroll = window.scrollY;
+  window.addEventListener("scroll", () => {
+    const current = Math.max(0, window.scrollY);
+    if (current !== lastScroll) myPlans.classList.toggle("scrolling-up", current < lastScroll);
+    lastScroll = current;
+  }, { passive: true });
+  myPlans.onclick = () => {
+    if (new URLSearchParams(location.search).has("event")) route(null);
+    window.scrollTo(0, 0);
+  };
   const url = new URL(location.href);
   if (url.searchParams.has("login")) {
     url.searchParams.delete("login");
     history.replaceState({}, "", url);
     toast("Discord sign-in didn’t finish. Try again.");
   }
-  render();
+  if (!account && !guestName) promptForName(session.configured);
+  else render();
 }
 
-async function accountAction(action: "logout" | "link") {
+function promptForName(discordEnabled: boolean) {
+  modal.innerHTML = `
+    <form id="guest-setup">
+      <h2 id="guest-title">Enter your name</h2>
+      <p class="muted">People on your plans will see this name. We’ll remember it in this browser.</p>
+      <input id="guest-name" aria-label="Your name" autocomplete="name"
+        placeholder="Your name" required maxlength="40" autofocus>
+      <button type="submit" class="primary">Continue</button>
+      ${discordEnabled ? '<button type="button" id="guest-login" class="discord-login">Sign in with Discord</button>' : ""}
+    </form>`;
+  modal.setAttribute("aria-labelledby", "guest-title");
+  const input = $<HTMLInputElement>("#guest-name");
+  input.oninput = () => input.setCustomValidity("");
+  const preventDismiss = (event: Event) => event.preventDefault();
+  modal.addEventListener("cancel", preventDismiss);
+  if (discordEnabled) $("#guest-login").onclick = () => $("#login").click();
+  $("#guest-setup").onsubmit = event => {
+    event.preventDefault();
+    const name = input.value.trim();
+    if (!name) {
+      input.setCustomValidity("Enter your name.");
+      input.reportValidity();
+      return;
+    }
+    guestName = name;
+    localStorage.setItem("mio-name", name);
+    modal.removeEventListener("cancel", preventDismiss);
+    modal.removeAttribute("aria-labelledby");
+    modal.close();
+    render();
+  };
+  modal.showModal();
+}
+
+function editNickname() {
+  if (!account) return;
+  const user = account;
+  modal.innerHTML = `
+    <div class="modal-head"><h2>Set nickname</h2>
+      <button class="close" id="close" aria-label="Close">×</button>
+    </div>
+    <form id="nickname-form">
+      <div><label for="nickname">Nickname</label>
+        <input id="nickname" maxlength="40" placeholder="${esc(user.name)}" value="${esc(user.nickname || "")}">
+      </div>
+      <div class="muted">This name appears on your plans. Leave it blank to use your Discord username.</div>
+      <div id="nickname-error" role="alert" hidden></div>
+      <button class="primary" type="submit">Save nickname</button>
+    </form>`;
+  $("#close").onclick = () => modal.close();
+  const input = $<HTMLInputElement>("#nickname");
+  input.focus();
+  const form = $<HTMLFormElement>("#nickname-form");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const save = $<HTMLButtonElement>("#nickname-form button");
+    save.disabled = true;
+    try {
+      const result = await fetch("/api/auth/nickname", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-mio-account": user.id },
+        body: JSON.stringify({nickname: input.value}),
+      });
+      const data = await result.json();
+      if (!result.ok) throw Error(data.error || "Couldn’t save nickname.");
+      user.nickname = data.nickname;
+      if (form.isConnected) modal.close();
+      const name = document.querySelector(".rsvp-name strong");
+      if (name) {
+        name.textContent = responseName();
+        // The regular event refresh updates the guest list and profile bubbles.
+      }
+      else render();
+      toast("Nickname saved");
+    } catch (error) {
+      if (!form.isConnected) return;
+      save.disabled = false;
+      $("#nickname-error").hidden = false;
+      $("#nickname-error").textContent = error instanceof Error ? error.message : "Couldn’t save nickname.";
+    }
+  };
+}
+
+async function logout() {
   flushResponse?.();
   await pendingResponse;
   try {
-    const response = await fetch("/api/auth/" + action, {
+    const response = await fetch("/api/auth/logout", {
       method: "POST",
-      headers: { "x-mio-action": action, "x-guest-key": key, "x-mio-account": account!.id },
+      headers: { "x-mio-action": "logout" },
     });
     if (!response.ok) throw Error((await response.json()).error);
-    if (action === "link") {
-      localStorage.removeItem("mio-events");
-      localStorage.removeItem("mio-key");
-    }
     location.reload();
   } catch (error) {
     toast(error instanceof Error ? error.message : "Couldn’t update your account.");
@@ -175,27 +274,14 @@ const localDate = (d: Date) =>
     String(d.getDate()).padStart(2, "0"),
   ].join("-");
 const isPast = (e: Plan) => new Date(e.date + "T" + e.time) < new Date();
-const pill = (s: string) =>
-  '<span class="pill ' +
-  (s === "Unavailable"
-    ? "no"
-    : s === "Don't know yet"
-      ? "maybe"
-      : s === "Going"
-        ? ""
-        : "neutral") +
-  '">' +
-  esc(s) +
-  "</span>";
 // Use the same placeholder in the plan summary and the RSVP list.
 function avatar(url?: string, host = false) {
   const image = url ? '<img src="' + esc(url) + '" alt="" referrerpolicy="no-referrer">' : "";
   return '<span class="avatar' + (host ? " host-avatar" : "") + '" aria-hidden="true">' + image + "</span>";
 }
-const option = (v: string, selected: string) =>
-  "<option " + (v === selected ? "selected" : "") + ">" + esc(v) + "</option>";
 // Keep invite links and browser back/forward navigation in sync.
 function route(id: string | null) {
+  window.scrollTo(0, 0);
   history.pushState(
     {},
     "",
@@ -212,12 +298,14 @@ let stopUpdates: (() => void) | undefined;
 
 // Load a single invite or the saved plans, skipping deleted entries.
 async function render() {
+  if (!account && !guestName) return;
   stopUpdates?.();
   stopUpdates = undefined;
   flushResponse?.();
   flushResponse = undefined;
   const id = new URLSearchParams(location.search).get("event");
-  if (account && $("#link-plans")) $("#link-plans").hidden = Boolean(id);
+  document.body.classList.toggle("event-page", Boolean(id));
+  $("#my-plans").hidden = !id;
   $("#new-plan").hidden = Boolean(id);
   app.innerHTML = '<div class="empty">Loading plans…</div>';
   if (id) {
@@ -309,8 +397,44 @@ const profileStatus = {
   Unavailable: { emoji: "❌", color: "red" },
 };
 
+const rideIcons = {
+  "Looking for a ride": { emoji: "🙋", color: "amber" },
+  Driving: { emoji: "🚗", color: "blue" },
+  "Got a ride": { emoji: "✅", color: "green" },
+};
+
+// Native radios keep keyboard navigation and the existing autosave form.
+function choiceBar<T extends string>(
+  name: "status" | "ride",
+  legend: string,
+  options: readonly T[],
+  icons: Record<T, { emoji: string; color: string }>,
+  selected?: T,
+) {
+  const choices = options.map(value => {
+    const { emoji, color } = icons[value];
+    return '<label class="' + color + '"><input type="radio" name="' + name +
+      '" value="' + esc(value) + '"' + (selected === value ? " checked" : "") +
+      '><span class="attendance-choice"><span aria-hidden="true">' + emoji +
+      '</span>' + esc(value) + '</span></label>';
+  }).join("");
+  return '<fieldset class="attendance"><legend>' + legend +
+    '</legend><div class="attendance-options ' + name + '-options">' +
+    choices + '</div></fieldset>';
+}
+
 // Keep the profile row in sync with the same member snapshot as the lists.
 // The accessible label includes the person's name and the full response.
+// Listen once across profile refreshes. Let the tapped control handle its own action.
+document.addEventListener("pointerdown", event => {
+  if (!(event.target instanceof Node)) return;
+  const open = document.querySelector<HTMLButtonElement>(".message-profile.is-open");
+  if (open && !open.contains(event.target)) {
+    open.classList.remove("is-open");
+    open.blur();
+  }
+}, true);
+
 function renderProfiles(members: Member[]) {
   const row = $(".profile-row");
   row.innerHTML = members.map(member => {
@@ -336,52 +460,70 @@ function renderProfiles(members: Member[]) {
       const available = row.getBoundingClientRect().right - profile.getBoundingClientRect().left;
       bubble.style.setProperty("--shift", Math.min(0, available - bubble.offsetWidth) + "px");
     };
-    profile.onpointerenter = position;
+    // Touch browsers can retain :hover after a tap. Track mouse hover separately.
+    profile.onpointerenter = event => {
+      if (event.pointerType !== "mouse") return;
+      profile.classList.add("is-hovered");
+      position();
+    };
+    profile.onpointerleave = event => {
+      if (event.pointerType === "mouse") profile.classList.remove("is-hovered");
+    };
     profile.onfocus = position;
-    profile.onclick = () => {
+    profile.onblur = () => profile.classList.remove("is-open");
+    profile.onclick = event => {
+      if (event.detail > 0 && profile.classList.contains("is-hovered")) return;
+      profile.classList.add("is-open");
       profile.focus({ preventScroll: true });
       position();
     };
     profile.onkeydown = event => {
-      if (event.key === "Escape") profile.blur();
+      if (event.key === "Escape") {
+        profile.classList.remove("is-open", "is-hovered");
+        profile.blur();
+      }
     };
   });
 }
 
 // Render the guest list and ride options without replacing the RSVP form.
-function renderResponses(e: Plan, assign: (driverId: string, passengerId: string) => void) {
+function renderResponses(
+  e: Plan,
+  assign: (driverId: string, passengerId: string) => void,
+  remove: (member: Member) => void,
+) {
   const me = e.members.find((m) => m.isMe),
     going = e.members.filter((m) => m.status === "Going").length,
     maybe = e.members.filter((m) => m.status === "Don't know yet").length;
   const drivers = e.members.filter((m) => m.ride === "Driving"),
     looking = e.members.filter((m) => m.ride === "Looking for a ride");
+  // A guest may have arranged a ride outside the plan. Only group passengers
+  // under a driver when there is an explicit assignment to that driver.
+  const unassigned = e.members.filter(m =>
+    m.ride === "Got a ride" && !drivers.some(d => d.id === m.driverId)
+  );
+  const availablePassengers = [...looking, ...unassigned];
   // Prioritize Going responses while preserving the order within each group.
   const members = [...e.members]
     .sort((a, b) => Number(b.status === "Going") - Number(a.status === "Going"))
-    .map(
-      (m) =>
-        '<div class="person">' +
-        avatar(m.avatar) +
-        '<div class="person-info"><strong>' +
-        esc(m.name) +
-        (m.isMe ? " (you)" : "") +
-        (m.isHost ? ' <span class="tiny">· Host</span>' : "") +
-        '</strong><div class="meta">' +
-        esc(m.ride) +
-        (m.available ? " · " + esc(m.available) : "") +
-        "</div>" +
-        (m.message ? '<div class="person-message">' + esc(m.message) + "</div>" : "") +
-        (m.alternative && e.flex
-          ? '<div class="tiny">Suggests: ' + esc(m.alternative) + "</div>"
-          : "") +
-        "</div>" +
-        pill(m.status) +
-        "</div>",
-    )
+    .map(m => {
+      const name = m.name + (m.isMe ? " (you)" : "") + (m.isHost ? " · Host" : "");
+      const details = [m.status, m.available, m.message,
+        e.flex && m.alternative ? "Suggests: " + m.alternative : ""].filter(Boolean);
+      const summary = [name, ...details].join(" · ");
+      return '<button type="button" class="person" data-member="' + esc(m.id) +
+        '" title="' + esc(summary) + '" aria-label="' + esc(summary) + '">' +
+        avatar(m.avatar, m.isHost) +
+        '<span class="person-info"><strong>' + esc(name) + '</strong>' +
+        (details.length > 1 ? ' · ' + esc(details.slice(1).join(" · ")) : "") +
+        '</span>' +
+        '<span class="status-bubble ' + profileStatus[m.status].color + '" aria-hidden="true">' +
+        profileStatus[m.status].emoji + '</span></button>';
+    })
     .join("");
   const rideCards = drivers
     .map((d) => {
-      const assigned = e.members.filter((m) => m.driverId === d.id),
+      const assigned = e.members.filter(m => m.ride === "Got a ride" && m.driverId === d.id),
         remain = Math.max(0, d.seats - assigned.length),
         allowed = e.isOwner || d.isMe;
       return (
@@ -393,23 +535,23 @@ function renderResponses(e: Plan, assign: (driverId: string, passengerId: string
         (remain === 1 ? "" : "s") +
         ' open</strong><div class="tiny">' +
         (assigned.length
-          ? "Riding with: " + assigned.map((m) => esc(m.name)).join(", ")
+          ? "Passengers: " + assigned.map(m => esc(m.name)).join(", ")
           : "No passengers yet") +
         "</div>" +
-        (remain && allowed && looking.length
+        (remain && allowed && availablePassengers.length
           ? '<select aria-label="Assign passenger to ' +
             esc(d.name) +
             '" data-driver="' +
             d.id +
             '"><option value="">Assign a passenger…</option>' +
-            looking
+            availablePassengers
               .map(
                 (m) =>
                   '<option value="' + m.id + '">' + esc(m.name) + "</option>",
               )
               .join("") +
             "</select>"
-          : remain && me?.ride === "Looking for a ride"
+          : remain && me && availablePassengers.includes(me)
             ? '<button type="button" class="secondary full" style="margin-top:9px" data-join="' +
               d.id +
               '">Join ride</button>'
@@ -419,11 +561,33 @@ function renderResponses(e: Plan, assign: (driverId: string, passengerId: string
     })
     .join("");
   // Update the two lists independently so the ride controls keep their focus.
+  const scrollTop = document.querySelector(".guest-list")?.scrollTop ?? 0;
   $("#responses").innerHTML =
-    '<section class="panel"><h2>Who’s coming?</h2>' +
+    '<section class="panel"><h2 id="guest-heading">Who’s coming?</h2>' +
+    '<div class="guest-list" role="region" aria-labelledby="guest-heading" tabindex="0">' +
     members +
-    '<p class="tiny response-counts">' + going + " going · " + maybe + " maybe</p>" +
+    '</div><p class="tiny response-counts">' + going + " going · " + maybe + " maybe</p>" +
     "</section>";
+  $(".guest-list").scrollTop = scrollTop;
+  // A narrow row can truncate long notes. Tap or press Enter for the full text.
+  document.querySelectorAll<HTMLButtonElement>("[data-member]").forEach(button => {
+    button.onclick = () => {
+      const member = e.members.find(m => m.id === button.dataset.member)!;
+      modal.innerHTML = '<div class="modal-head"><h2>' + esc(member.name) +
+        '</h2><button type="button" class="close" aria-label="Close" id="close">×</button></div>' +
+        '<div class="guest-details">' + esc(member.status) +
+        (member.available ? '<p>Available ' + esc(member.available) + '</p>' : "") +
+        (member.message ? '<p>' + esc(member.message) + '</p>' : "") +
+        (e.flex && member.alternative ? '<p>Suggests: ' + esc(member.alternative) + '</p>' : "") +
+        '</div>' +
+        (e.isOwner && !member.isHost
+          ? '<div class="profile-actions"><button type="button" class="danger" id="remove-member">Remove attendee</button><div role="alert" id="remove-error" hidden></div></div>'
+          : "");
+      $("#close").onclick = () => modal.close();
+      if (e.isOwner && !member.isHost) $("#remove-member").onclick = () => remove(member);
+      modal.showModal();
+    };
+  });
   $("#rides").innerHTML =
     '<section class="panel"><h2>Rides</h2><div class="hint" style="margin-bottom:12px">' +
     looking.length +
@@ -438,7 +602,11 @@ function renderResponses(e: Plan, assign: (driverId: string, passengerId: string
         looking.map((m) => esc(m.name)).join(", ") +
         "</div>"
       : "") +
-    (!drivers.length && !looking.length
+    (unassigned.length
+      ? '<div class="meta">Got a ride · No driver selected: ' +
+        unassigned.map(m => esc(m.name)).join(", ") + "</div>"
+      : "") +
+    (!drivers.length && !looking.length && !unassigned.length
       ? '<p class="muted">Nobody needs a ride yet.</p>'
       : "") +
     "</section>";
@@ -457,13 +625,13 @@ function renderResponses(e: Plan, assign: (driverId: string, passengerId: string
 function detail(e: Plan) {
   const me = e.members.find((m) => m.isMe);
   app.innerHTML =
-    '<div class="plan-toolbar"><button class="back" id="back">‹ My plans</button>' +
+    '<header class="event-hero"><div class="event-title-row"><h1>' +
+    esc(e.title) +
+    '</h1>' +
     (e.isOwner
       ? '<div class="actions"><button class="quiet" id="edit">Edit plan</button><button class="primary" id="share">Copy invite link</button></div>'
       : "") +
-    '</div><div class="detail-head"><div><h1>' +
-    esc(e.title) +
-    '</h1><p class="event-date">' +
+    '</div><p class="event-date">' +
     esc(day(e.date)) + " · " + esc(time(e.time)) +
     '</p>' +
     (e.flex ? '<span class="pill flexible">Proposed date and time</span>' : "") +
@@ -472,14 +640,11 @@ function detail(e: Plan) {
     '</p><div class="profile-row"></div>' +
     (e.cost ? '<p class="event-cost">Expected cost · ' + esc(e.cost) + '</p>' : "") +
     (e.description ? '<p class="description">' + esc(e.description) + "</p>" : "") +
-    "</div></div>" +
-    '<form id="rsvp" class="columns"><section class="panel"><h2>' +
-    (me ? "Your RSVP" : "You’re invited!") +
-    '</h2><div><label for="guestname">Your name</label><input id="guestname" name="name" maxlength="40" required placeholder="Your name" value="' +
-    esc(me?.name || account?.name || localStorage.getItem("mio-name") || "") +
-    '"></div><div><label for="status">Are you coming?</label><select id="status" name="status">' +
-    statusOptions.map((s) => option(s, me?.status || "Going")).join("") +
-    '</select></div><div><label for="message">Message (optional)</label><input id="message" name="message" maxlength="100" placeholder="Add a note for the group" value="' +
+    "</header>" +
+    '<form id="rsvp" class="columns"><section class="panel">' +
+    choiceBar("status", "Are you coming?", statusOptions, profileStatus, me?.status) +
+    '<p class="rsvp-name">Responding as <strong>' + esc(responseName()) + '</strong></p>' +
+    '<div><label for="message">Message (optional)</label><input id="message" name="message" maxlength="100" placeholder="Add a note for the group" value="' +
     esc(me?.message || "") +
     '"></div><div><label for="availability">Available time (optional)</label><input name="available" id="availability" placeholder="e.g. After 6 PM" maxlength="80" value="' +
     esc(me?.available || "") +
@@ -489,14 +654,13 @@ function detail(e: Plan) {
         esc(me?.alternative || "") +
         '"></div>'
       : "") +
-    '</section><div class="stack"><div id="responses"></div><section class="panel"><h2>Ride status</h2><div><label for="ride">Transportation</label><select name="ride" id="ride">' +
-    rideOptions.map((s) => option(s, me?.ride || "All good")).join("") +
-    '</select></div><div id="seatsWrap" ' +
+    '</section><div id="responses"></div><section class="panel">' +
+    choiceBar("ride", "Ride status", rideOptions, rideIcons, me?.ride || "Got a ride") +
+    '<div id="seatsWrap" ' +
     (me?.ride === "Driving" ? "" : "hidden") +
     '><label for="seats">Available passenger seats</label><input id="seats" name="seats" type="number" min="1" max="8" value="' +
     (me?.seats || 3) +
-    '"></div><div class="tiny" role="status" id="rsvpStatus"></div></section><div id="rides"></div></div></form>';
-  $("#back").onclick = () => route(null);
+    '"></div><div class="tiny" role="status" id="rsvpStatus"></div></section><div id="rides"></div></form>';
   if ($("#edit")) $("#edit").onclick = () => planModal(e);
   const share = async () => {
     let url = location.origin + location.pathname + "?event=" + e.id;
@@ -508,12 +672,15 @@ function detail(e: Plan) {
     }
   };
   if (e.isOwner) $("#share").onclick = share;
-  const ride = $<HTMLSelectElement>("#ride");
+  const form = $<HTMLFormElement>("#rsvp");
+  const ride = form.elements.namedItem("ride") as RadioNodeList;
   const updateSeats = () => {
     $("#seatsWrap").hidden = ride.value !== "Driving";
   };
-  ride.onchange = updateSeats;
-  const form = $<HTMLFormElement>("#rsvp");
+  // Programmatic updates from ride assignments and polling don't fire change.
+  form.querySelectorAll<HTMLInputElement>('input[name="ride"]').forEach(input => {
+    input.onchange = updateSeats;
+  });
   const message = $("#rsvpStatus");
   let timer: number | undefined;
   let revision = 0;
@@ -528,19 +695,19 @@ function detail(e: Plan) {
     const next = JSON.stringify(plan.members);
     if (snapshot !== next) {
       renderProfiles(plan.members);
-      renderResponses(plan, assign);
+      renderResponses(plan, assign, removeAttendee);
       snapshot = next;
     }
     latest = plan;
   }
 
   // A read started before a write must never replace its newer result.
-  function write(path: string, data: object, onSaved: (plan: Plan) => void, onError: (reason: string) => void) {
+  function write(path: string, data: object, onSaved: (plan: Plan) => void, onError: (reason: string) => void, method = "PUT") {
     read?.abort();
     writes++;
     pendingResponse = pendingResponse.then(async () => {
       try {
-        const plan = await api("/" + e.id + path, "PUT", data);
+        const plan = await api("/" + e.id + path, method, data);
         if (!form.isConnected) return;
         updateLists(plan);
         onSaved(plan);
@@ -550,6 +717,21 @@ function detail(e: Plan) {
         writes--;
       }
     });
+  }
+
+  function removeAttendee(member: Member) {
+    if (!confirm("Remove " + member.name + " from this plan?")) return;
+    const button = $<HTMLButtonElement>("#remove-member");
+    button.disabled = true;
+    write("/members/" + encodeURIComponent(member.id), {}, () => {
+      if (button.isConnected) modal.close();
+      toast("Attendee removed");
+    }, reason => {
+      if (!button.isConnected) return;
+      button.disabled = false;
+      $("#remove-error").textContent = reason;
+      $("#remove-error").hidden = false;
+    }, "DELETE");
   }
 
   function assign(driverId: string, passengerId: string) {
@@ -565,7 +747,7 @@ function detail(e: Plan) {
   }
 
   // A passenger can be reassigned by another guest. Apply that change only
-  // when the dropdown still matches the last saved choice, leaving drafts alone.
+  // when the selected ride still matches the last saved choice, leaving drafts alone.
   async function refreshLists() {
     if (document.hidden || read || writes || !form.isConnected) return;
     const request = new AbortController();
@@ -576,6 +758,12 @@ function detail(e: Plan) {
       const previous = latest.members.find(m => m.isMe);
       const current = plan.members.find(m => m.isMe);
       updateLists(plan);
+      if (previous && !current) {
+        window.clearTimeout(timer);
+        timer = undefined;
+        form.querySelectorAll<HTMLInputElement>("input").forEach(input => input.disabled = true);
+        message.textContent = "The host removed your response. Reload to respond again.";
+      }
       if (previous && current && previous.ride !== current.ride && ride.value === previous.ride) {
         ride.value = current.ride;
         updateSeats();
@@ -607,14 +795,19 @@ function detail(e: Plan) {
     read?.abort();
   };
 
-  // Send dropdown changes immediately. Wait briefly for typing to pause,
+  // Send attendance and ride changes immediately. Wait briefly for typing to pause,
   // then queue a snapshot so an older request can never overwrite a newer one.
-  function saveResponse() {
+  function saveResponse(rideChanged = false) {
     window.clearTimeout(timer);
     timer = undefined;
     const data = Object.fromEntries(new FormData(form));
-    if (!String(data.name).trim()) {
-      message.textContent = "Enter your name to save your RSVP.";
+    data.name = responseName();
+    const existing = latest.members.find(m => m.isMe);
+    if (existing) data.memberId = existing.id;
+    // Distinguish a deliberate ride choice from autosaving an old passenger tab.
+    if (rideChanged) data.rideChanged = "true";
+    if (!data.status) {
+      message.textContent = "Choose an attendance status to save your RSVP.";
       return;
     }
     if (!form.checkValidity()) {
@@ -624,7 +817,6 @@ function detail(e: Plan) {
     const edit = revision;
     message.textContent = "Saving…";
     write("/rsvp", data, current => {
-      if (!account) localStorage.setItem("mio-name", String(data.name));
       if (edit !== revision) return;
       const saved = current.members.find(m => m.isMe);
       if (saved) ride.value = saved.ride;
@@ -643,20 +835,27 @@ function detail(e: Plan) {
     if (event.target instanceof HTMLSelectElement && !event.target.name) return;
     revision++;
     window.clearTimeout(timer);
-    if (event.target instanceof HTMLSelectElement) return;
+    if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement && event.target.type === "radio") return;
     message.textContent = "";
     timer = window.setTimeout(saveResponse, 450);
   };
   // Change bubbles after the dropdown handlers update the dependent fields.
   form.onchange = event => {
     if (event.target instanceof HTMLSelectElement && !event.target.name) return;
-    if (event.target instanceof HTMLSelectElement || timer !== undefined) saveResponse();
+    if (event.target instanceof HTMLSelectElement ||
+        event.target instanceof HTMLInputElement && event.target.type === "radio" ||
+        timer !== undefined) saveResponse(event.target instanceof HTMLInputElement && event.target.name === "ride");
   };
   form.onsubmit = event => {
     event.preventDefault();
     flushResponse?.();
   };
 }
+// Guests can still respond from an invite without a Discord account.
+function responseName() {
+  return account?.nickname || account?.name || guestName;
+}
+
 // Use the same form for new plans and host edits.
 function planModal(e?: Plan) {
   let today = new Date();
@@ -680,10 +879,8 @@ function planModal(e?: Plan) {
     esc(e?.location || "") +
     '"></div><div><label for="description">Details (optional)</label><textarea id="description" name="description" maxlength="1000" placeholder="Anything friends should know?">' +
     esc(e?.description || "") +
-    '</textarea></div><div class="two"><div><label for="cost">Expected cost (optional)</label><input id="cost" name="cost" maxlength="80" placeholder="e.g. $15 each" value="' +
+    '</textarea></div><div><div><label for="cost">Expected cost (optional)</label><input id="cost" name="cost" maxlength="80" placeholder="e.g. $15 each" value="' +
     esc(e?.cost || "") +
-    '"></div><div><label for="hostName">Your name</label><input id="hostName" name="hostName" maxlength="40" required placeholder="Name" value="' +
-    esc(e?.hostName || account?.name || localStorage.getItem("mio-name") || "") +
     '"></div></div><div id="planError" class="error" hidden></div><div class="modal-actions">' +
     (e
       ? '<button type="button" class="danger" id="delete">Delete</button>'
@@ -722,14 +919,14 @@ function planModal(e?: Plan) {
       new FormData(ev.currentTarget as HTMLFormElement),
     );
     // FormData stores the hidden date choice as a string.
-    const plan = { ...data, flex: data.flex === "true" };
+    const hostName = responseName();
+    const plan = { ...data, hostName, flex: data.flex === "true" };
     let btn = (
       ev.currentTarget as HTMLFormElement
     ).querySelector<HTMLButtonElement>("[type=submit]")!;
     btn.disabled = true;
     try {
       let evt = await api(e ? "/" + e.id : "", e ? "PUT" : "POST", plan);
-      if (!account) localStorage.setItem("mio-name", String(data.hostName));
       saveId(evt.id);
       modal.close();
       route(evt.id);

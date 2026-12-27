@@ -26,6 +26,7 @@ interface EventRow {
 }
 interface ResponseRow {
   avatar: string | null;
+  username: string | null;
   guest_key: string;
   body: string;
 }
@@ -43,7 +44,7 @@ const trim = (v: unknown, n: number) =>
 const validKey = (k: unknown): k is string =>
   typeof k === "string" && /^[a-f0-9-]{36}$/.test(k);
 // Validate the calendar fields and limit the size of stored text.
-function cleanEvent(x: Input): PlanDetails {
+function cleanEvent(x: Input, username?: string): PlanDetails {
   const title = trim(x.title, 80),
     date = trim(x.date, 10),
     time = trim(x.time, 5);
@@ -60,12 +61,12 @@ function cleanEvent(x: Input): PlanDetails {
     location,
     description: trim(x.description, 1000),
     cost: trim(x.cost, 80),
-    hostName: trim(x.hostName, 40) || "Host",
+    hostName: username || trim(x.hostName, 40) || "Host",
   };
 }
 // Only drivers offer seats and only flexible plans accept alternative times.
-function cleanResponse(x: Input, flex: boolean): Omit<RSVP, "id" | "driverId"> {
-  let name = trim(x.name, 40),
+function cleanResponse(x: Input, flex: boolean, username?: string): Omit<RSVP, "id" | "driverId"> {
+  let name = username || trim(x.name, 40),
     status = x.status,
     ride = x.ride;
   if (!name) throw Error("Enter your name.");
@@ -101,8 +102,9 @@ async function readEvent(
   if (!row) return null;
   const rows = (
     await db
-      .prepare(`SELECT r.guest_key, r.body, a.avatar FROM responses r
+      .prepare(`SELECT r.guest_key, r.body, a.avatar, COALESCE(n.nickname, a.name) AS username FROM responses r
         LEFT JOIN discord_accounts a ON r.guest_key = 'discord:' || a.id
+        LEFT JOIN discord_nicknames n ON n.account_id = a.id
         WHERE r.event_id=?`)
       .bind(id)
       .all<ResponseRow>()
@@ -116,6 +118,9 @@ async function readEvent(
       : p.status;
     return {
       ...p,
+      name: r.username || p.name,
+      // Older plans used All good for people who didn't need a ride.
+      ride: p.ride === "All good" ? "Got a ride" : p.ride,
       status,
       message: p.message ?? (p.status === "Custom" ? custom || "" : ""),
       avatar: r.avatar || undefined,
@@ -123,14 +128,25 @@ async function readEvent(
       isMe: r.guest_key === key,
     };
   });
+  const details: PlanDetails = JSON.parse(row.body);
   return {
     id: row.id,
-    ...(JSON.parse(row.body) as PlanDetails),
+    ...details,
+    hostName: members.find(m => m.isHost)?.name || details.hostName,
     created: row.created,
     isOwner: row.owner === key,
     members,
   };
 }
+// A driver leaving the plan or changing their ride releases only their own passengers.
+function releasePassengers(db: Database, eventId: string, driverId: string) {
+  return db.prepare(`
+    UPDATE responses
+    SET body = json_set(body, '$.ride', 'Looking for a ride', '$.driverId', '')
+    WHERE event_id = ? AND json_extract(body, '$.driverId') = ?
+  `).bind(eventId, driverId);
+}
+
 export async function api(req: Request, db: Database, config: DiscordConfig = {}): Promise<Response> {
   const url = new URL(req.url),
     method = req.method,
@@ -145,7 +161,7 @@ export async function api(req: Request, db: Database, config: DiscordConfig = {}
     const key = account ? "discord:" + account.id : validKey(guest) ? guest : null;
     if (!key) return json({ error: "Missing guest identity." }, 400);
     if (parts.length === 2 && parts[1] === "events" && method === "POST") {
-      const body = cleanEvent(await req.json()),
+      const body = cleanEvent(await req.json(), account?.nickname || account?.name),
         id = crypto.randomUUID(),
         created = new Date().toISOString();
       await db
@@ -157,7 +173,7 @@ export async function api(req: Request, db: Database, config: DiscordConfig = {}
         name: body.hostName,
         status: "Going",
         message: "",
-        ride: "All good",
+        ride: "Got a ride",
         seats: 0,
         available: "",
         alternative: "",
@@ -178,7 +194,7 @@ export async function api(req: Request, db: Database, config: DiscordConfig = {}
     if (parts.length === 3 && method === "PUT") {
       if (!evt.isOwner)
         return json({ error: "Only the host can edit this plan." }, 403);
-      const body = cleanEvent(await req.json());
+      const body = cleanEvent(await req.json(), account?.nickname || account?.name);
       await db
         .prepare("UPDATE events SET body=? WHERE id=?")
         .bind(JSON.stringify(body), id)
@@ -194,12 +210,30 @@ export async function api(req: Request, db: Database, config: DiscordConfig = {}
       ]);
       return json({ ok: true });
     }
+    if (parts.length === 5 && parts[3] === "members" && method === "DELETE") {
+      if (!evt.isOwner) return json({ error: "Only the host can remove attendees." }, 403);
+      const member = evt.members.find(m => m.id === parts[4]);
+      if (!member) return json({ error: "Attendee not found." }, 404);
+      if (member.isHost) return json({ error: "The host cannot be removed." }, 403);
+
+      // Match the public member ID within this event, never a guest key supplied by a client.
+      const remove = db.prepare(`
+        DELETE FROM responses
+        WHERE event_id = ? AND guest_key <> ? AND json_extract(body, '$.id') = ?
+      `).bind(id, key, member.id);
+      await db.batch([remove, releasePassengers(db, id, member.id)]);
+      return json(await readEvent(db, id, key));
+    }
     if (parts[3] === "rsvp" && method === "PUT") {
-      const response = cleanResponse(await req.json(), evt.flex),
+      const input: Input = await req.json();
+      const response = cleanResponse(input, evt.flex, account?.nickname || account?.name),
         old = evt.members.find((m) => m.isMe);
+      // A stale autosave must not recreate an RSVP the host just removed.
+      if (input.memberId && input.memberId !== old?.id)
+        return json({ error: "Your response was removed. Reload to respond again." }, 409);
       // A passenger with an older page may autosave "Got a ride" after
       // their driver stopped driving. Keep the released status in that case.
-      if (response.ride === "Got a ride" && old?.ride === "Looking for a ride")
+      if (input.rideChanged !== "true" && response.ride === "Got a ride" && old?.ride === "Looking for a ride")
         response.ride = old.ride;
       const value: RSVP = {
         ...response,
@@ -213,14 +247,7 @@ export async function api(req: Request, db: Database, config: DiscordConfig = {}
         .bind(id, key, JSON.stringify(value));
 
       if (old?.ride === "Driving" && value.ride !== "Driving") {
-        // Release the passengers currently assigned to this driver, in this
-        // plan only. Updating just the ride fields preserves their own RSVPs.
-        const release = db.prepare(`
-          UPDATE responses
-          SET body = json_set(body, '$.ride', 'Looking for a ride', '$.driverId', '')
-          WHERE event_id = ? AND json_extract(body, '$.driverId') = ?
-        `).bind(id, old.id);
-        await db.batch([save, release]);
+        await db.batch([save, releasePassengers(db, id, old.id)]);
       } else {
         await save.run();
       }

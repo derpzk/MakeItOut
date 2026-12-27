@@ -14,6 +14,7 @@ test("A host creates a plan, guests RSVP, rides are assigned, and host alone can
     ),
   );
   sql.exec(readFileSync(new URL("../../drizzle/0001_discord.sql", import.meta.url), "utf8"));
+  sql.exec(readFileSync(new URL("../../drizzle/0002_nicknames.sql", import.meta.url), "utf8"));
   const db = sqliteDatabase(sql);
   const host = crypto.randomUUID(),
     guest = crypto.randomUUID(),
@@ -49,9 +50,13 @@ test("A host creates a plan, guests RSVP, rides are assigned, and host alone can
   assert.equal(event.title, plan.title);
   assert.equal(event.members.length, 1);
   assert.equal(event.members[0].isHost, true);
+  assert.equal(event.members[0].ride, "Got a ride");
+  sql.prepare("UPDATE responses SET body=json_set(body, '$.ride', 'All good') WHERE event_id=?")
+    .run(event.id);
   let path = "/" + event.id;
   let [, view] = await request(guest, path);
   assert.equal(view.isOwner, false);
+  assert.equal(view.members[0].ride, "Got a ride");
   assert.equal(view.members[0].isMe, false);
   assert.equal("guest_key" in view.members[0], false);
   assert.equal((await request(guest, path, "PUT", plan))[0], 403);
@@ -116,7 +121,7 @@ test("A host creates a plan, guests RSVP, rides are assigned, and host alone can
     driverId: driver.id, passengerId: pat.id,
   }))[0], 200);
 
-  const [stopped, released] = await respond(host, "Alex", "All good");
+  const [stopped, released] = await respond(host, "Alex", "Got a ride");
   assert.equal(stopped, 200);
   for (const id of [passenger.id, pat.id]) {
     const member = released.members.find(m => m.id === id)!;
@@ -137,6 +142,11 @@ test("A host creates a plan, guests RSVP, rides are assigned, and host alone can
 
   const [, staleSave] = await respond(extra, "Pat", "Got a ride");
   assert.equal(staleSave.members.find(m => m.isMe)!.ride, "Looking for a ride");
+  const [, chosen] = await request(extra, path + "/rsvp", "PUT", {
+    name: "Pat", status: "Going", ride: "Got a ride", rideChanged: "true",
+  });
+  assert.equal(chosen.members.find(m => m.isMe)!.ride, "Got a ride");
+  assert.equal(chosen.members.find(m => m.isMe)!.driverId, "");
 
   // An old custom response becomes a message, without assuming attendance.
   const legacy = { ...sam, status: "Custom", custom: "After the game", message: undefined };
@@ -145,12 +155,28 @@ test("A host creates a plan, guests RSVP, rides are assigned, and host alone can
   const [, migrated] = await request(guest, path);
   assert.equal(migrated.members.find(m => m.isMe)!.message, "After the game");
   assert.equal(migrated.members.find(m => m.isMe)!.status, "Don't know yet");
-  assert.equal((await respond(guest, "Sam", "All good"))[0], 200);
+  assert.equal((await respond(guest, "Sam", "Got a ride"))[0], 200);
   const [, cleared] = await request(guest, path);
   assert.equal(cleared.members.find(m => m.isMe)!.message, "");
   assert.equal((await request(guest, path + "/rsvp", "PUT", {
-    name: "Sam", status: "Custom", ride: "All good",
+    name: "Sam", status: "Custom", ride: "Got a ride",
   }))[0], 400);
+
+  const remove = (key: string, memberId: string) =>
+    request(key, path + "/members/" + memberId, "DELETE");
+  assert.equal((await remove(guest, jo.id))[0], 403);
+  assert.equal((await remove(host, driver.id))[0], 403);
+  const [removed, afterRemoval] = await remove(host, jo.id);
+  assert.equal(removed, 200);
+  assert.equal(afterRemoval.members.some(m => m.id === jo.id), false);
+  const releasedLee = afterRemoval.members.find(m => m.id === lee.id)!;
+  assert.equal(releasedLee.ride, "Looking for a ride");
+  assert.equal(releasedLee.driverId, "");
+  assert.equal((await remove(host, jo.id))[0], 404);
+  assert.equal((await request(stranger, path + "/rsvp", "PUT", {
+    name: "Jo", status: "Going", ride: "Driving", memberId: jo.id,
+  }))[0], 409);
+  assert.equal((await remove(host, pat.id))[0], 200);
 
   let [, modified] = await request(host, path, "PUT", {
     ...plan,

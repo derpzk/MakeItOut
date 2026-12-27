@@ -68,6 +68,6 @@ const server = createServer(async (req, res) => {
 });
 server.listen(Number(process.env.PORT || 3000), "0.0.0.0", () =>
   console.log(
-    "MakeItOut running on http://localhost:" + (process.env.PORT || 3000),
+    "BerdSyndrome running on http://localhost:" + (process.env.PORT || 3000),
   ),
 );

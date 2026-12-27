@@ -1,0 +1,14 @@
+{
+  "name": "app",
+  "main": "dist/server/index.js",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "berdsyndrome",
+      "database_id": "50a039d6-db09-46f1-9c79-a30c6bef4bc5",
+      "migrations_dir": "drizzle"
+    }
+  ]
+}
