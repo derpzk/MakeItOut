@@ -69,3 +69,5 @@ The Worker serves the built app and uses a separate D1 database. Local events st
 6. Test sign-in on the public site and create an event. Open its invite in a private window to check guest access.
 
 For subsequent updates, build again, apply any new remote migrations, and deploy. The local database and .env file are ignored by Git.
+
+Looking to add integration with Discord bot and more features yet to come!
